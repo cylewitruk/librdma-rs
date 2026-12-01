@@ -19,7 +19,7 @@ jobs:
   ci:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6 # >= 6.0.3 for SHA-256 repositories
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           build-warnings: warn
