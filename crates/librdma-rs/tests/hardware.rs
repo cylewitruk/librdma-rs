@@ -21,7 +21,8 @@ fn control_path_smoke() {
     let port = ctx.query_port(1).unwrap();
     assert!(port.gid_tbl_len > 0, "{port:?}");
     let gids = ctx.query_gids(1).unwrap();
-    eprintln!("{:?}: {gids:?}", ctx.device_name());
+    eprintln!("{:?}: {port:?}", ctx.device_name());
+    eprintln!("GIDs: {gids:?}");
 
     let pd = ctx.alloc_pd().unwrap();
     let cq = ctx.create_cq(16).unwrap();
@@ -42,17 +43,27 @@ fn control_path_smoke() {
     assert_eq!(cq.in_flight(), 1);
     assert_eq!(cq.poll(16, |_| {}).unwrap(), 0);
 
-    // Sends are rejected outside RTS and hand the buffer back.
-    let err = qp.post_send(pd.alloc_buf(64).unwrap(), 8).unwrap_err();
-    assert_matches!(
-        err.error(),
-        librdma_rs::Error::Verb {
-            verb: "ibv_post_send",
-            ..
+    // Sending before RTS is provider-specific: rdma-core providers reject it,
+    // Apple's accepts it. Either way the buffer is accounted for: returned
+    // on rejection, tracked (until the QP is destroyed) on acceptance.
+    match qp.post_send(pd.alloc_buf(64).unwrap(), 8) {
+        Ok(()) => {
+            eprintln!("provider accepted a send in INIT");
+            assert_eq!(cq.in_flight(), 2);
         }
-    );
-    assert_eq!(err.into_inner().len(), 64);
-    assert_eq!(cq.in_flight(), 1);
+        Err(err) => {
+            eprintln!("provider rejected a send in INIT: {err}");
+            assert_matches!(
+                err.error(),
+                librdma_rs::Error::Verb {
+                    verb: "ibv_post_send",
+                    ..
+                }
+            );
+            assert_eq!(err.into_inner().len(), 64);
+            assert_eq!(cq.in_flight(), 1);
+        }
+    }
 
     // Dropping in any order is fine: parents are kept alive by children.
     drop(ctx);
