@@ -63,6 +63,18 @@ impl From<&'static LoadError> for Error {
     }
 }
 
+/// The current `errno`. Apple's provider sometimes stores it negated (e.g.
+/// `-ENOMEM`), so negative values are flipped.
+fn last_errno() -> io::Error {
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(code) if code < 0 => code
+            .checked_neg()
+            .map_or(error, io::Error::from_raw_os_error),
+        _ => error,
+    }
+}
+
 /// Maps a verb's integer return value to a result.
 ///
 /// Verbs report failure inconsistently: an errno value directly (`> 0`),
@@ -70,7 +82,7 @@ impl From<&'static LoadError> for Error {
 pub fn check(verb: &'static str, ret: c_int) -> Result<()> {
     let source = match ret {
         0 => return Ok(()),
-        -1 => io::Error::last_os_error(),
+        -1 => last_errno(),
         ret => io::Error::from_raw_os_error(ret.saturating_abs()),
     };
     Err(Error::Verb { verb, source })
@@ -80,7 +92,7 @@ pub fn check(verb: &'static str, ret: c_int) -> Result<()> {
 pub fn check_ptr<T>(verb: &'static str, ptr: *mut T) -> Result<NonNull<T>> {
     NonNull::new(ptr).ok_or_else(|| Error::Verb {
         verb,
-        source: io::Error::last_os_error(),
+        source: last_errno(),
     })
 }
 

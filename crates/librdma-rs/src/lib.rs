@@ -88,13 +88,13 @@
 //! types, both queue families, [`Completion`], the post errors (except
 //! [`RawPostError`], which holds a raw pointer) and [`Error`] are
 //! `Send + Sync`. This assumes, as libibverbs documents, that control-path
-//! verbs (create/destroy/modify/query) are thread-safe, which is unverified
-//! for Apple's implementation. Data-path calls are serialised by the
-//! wrappers instead of relying on the provider: posting takes `&mut`, a
-//! tracked CQ polls under its internal lock (released before completion
-//! callbacks run), and an unmanaged CQ polls through `&mut` on its single
-//! handle. Posting to a QP while another thread polls its CQ is assumed
-//! safe, as in every verbs provider.
+//! verbs (create/destroy/modify/query) are thread-safe; see
+//! [provider observations](#provider-observations) for where Apple's
+//! provider falls short. Data-path calls are serialised by the wrappers
+//! instead of relying on the provider: posting takes `&mut`, a tracked CQ
+//! polls under its internal lock (released before completion callbacks
+//! run), and an unmanaged CQ polls through `&mut` on its single handle.
+//! Posting to a QP while another thread polls its CQ works on hardware.
 //!
 //! # Thunderbolt limits
 //!
@@ -103,6 +103,24 @@
 //! 16,773,120 bytes, queues sized in 4 KiB frames, and every receive must
 //! span the same number of frames as the send it matches. See [`QpConfig`]
 //! and [`QueuePair::post_send`].
+//!
+//! # Provider observations
+//!
+//! Measured on macOS 27.2 between two Thunderbolt 5 Macs; not documented by
+//! Apple, so they may change:
+//!
+//! - At most 3 queue pairs (`ENOMEM`) and 5 protection domains (`EBUSY`)
+//!   alive per process. Devices without a link fail `alloc_pd` and
+//!   `create_cq`.
+//! - One scatter/gather entry per request: `create_qp` fails with
+//!   `EOPNOTSUPP` for more.
+//! - After two register/deregister cycles on a protection domain,
+//!   `ibv_modify_qp` to INIT fails with `EFAULT` for every queue pair in
+//!   it. Queue pairs already past INIT, and other domains, are unaffected.
+//!   Bring queue pairs to INIT before freeing registrations, or use a fresh
+//!   domain per connection.
+//! - `ibv_reg_mr` can fail with `ENOMEM` when threads register and
+//!   deregister in one shared protection domain while posting receives.
 //!
 //! # Not covered
 //!
