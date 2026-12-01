@@ -71,7 +71,8 @@
 //!   [`thawed`](FrozenBuf::try_thaw) once every send is polled.
 //! - **Gather/scatter:** [`QueuePair::post_send_gather`] and
 //!   [`QueuePair::post_recv_scatter`] post up to [`MAX_SGE`] buffers as one
-//!   message.
+//!   message, as far as the provider allows (Apple's allows one; see
+//!   [provider observations](#provider-observations)).
 //! - **Batching:** [`SendBatch`] / [`RecvBatch`] post many requests with one
 //!   provider call.
 //! - **Unmanaged queues:** [`UnmanagedQueuePair`] and
@@ -114,13 +115,16 @@
 //!   `create_cq`.
 //! - One scatter/gather entry per request: `create_qp` fails with
 //!   `EOPNOTSUPP` for more.
-//! - After two register/deregister cycles on a protection domain,
-//!   `ibv_modify_qp` to INIT fails with `EFAULT` for every queue pair in
-//!   it. Queue pairs already past INIT, and other domains, are unaffected.
-//!   Bring queue pairs to INIT before freeing registrations, or use a fresh
-//!   domain per connection.
+//! - Once a protection domain has had a memory region deregistered and
+//!   another registered (e.g. register, deregister, register),
+//!   `ibv_modify_qp` to INIT can fail with `EFAULT` for every queue pair in
+//!   it. Queue pairs already past INIT keep working, and other domains are
+//!   unaffected. Bring queue pairs to INIT before freeing registrations, or
+//!   use a fresh domain per connection.
 //! - `ibv_reg_mr` can fail with `ENOMEM` when threads register and
 //!   deregister in one shared protection domain while posting receives.
+//! - Same-host loopback (a queue pair connected to another on the same
+//!   device) produces no completions.
 //!
 //! # Not covered
 //!

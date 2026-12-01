@@ -5,7 +5,8 @@
 //! Scenarios, each on its own freshly connected UC queue pair:
 //!
 //! 1. Message sizes from one 4 KiB frame to the 16,773,120-byte maximum.
-//! 2. Gather/scatter: a two-part send into a two-part receive.
+//! 2. Gather/scatter: a two-part send into a two-part receive (skipped
+//!    if the provider rejects two-entry queue pairs).
 //! 3. Posting on one thread while another thread polls.
 //! 4. TN3205's frame-count rule: a 16 KiB send into a 32 KiB receive
 //!    (reported, not asserted).
@@ -13,9 +14,12 @@
 //!    protection domain were deregistered.
 //!
 //! ```text
-//! host A: probe <device> server 0.0.0.0:18516
-//! host B: probe <device> client <host A>:18516
+//! host A: cargo run --release --example probe -- <device> server 0.0.0.0:18516
+//! host B: cargo run --release --example probe -- <device> client <host A>:18516
 //! ```
+//!
+//! `<device>` is an RDMA device name (`uc_pingpong list` prints them). The
+//! port must have an IPv4-mapped GID. Exits non-zero if any scenario failed.
 
 #![allow(clippy::cast_precision_loss, reason = "rates are only reported")]
 

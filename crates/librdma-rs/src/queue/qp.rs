@@ -41,10 +41,10 @@ pub struct QpConfig {
     /// Receive queue size (4 KiB frames on Thunderbolt).
     pub max_recv_wr: u32,
     /// Scatter/gather entries per send (at most [`MAX_SGE`](crate::MAX_SGE) for tracked
-    /// posting). Apple's support for more than one is unverified.
+    /// posting). Apple's provider accepts only one.
     pub max_send_sge: u32,
     /// Scatter/gather entries per receive (at most [`MAX_SGE`](crate::MAX_SGE) for tracked
-    /// posting).
+    /// posting). Apple's provider accepts only one.
     pub max_recv_sge: u32,
 }
 
@@ -247,7 +247,7 @@ impl QpState {
 ///
 /// Posting takes `&mut self`, so the send and receive queues are never
 /// posted to concurrently. Apple documents at most 10 UC queue pairs
-/// (TN3205).
+/// (TN3205); see the crate docs for the lower limit observed per process.
 pub struct QueuePair<M: Mode = Tracked> {
     ptr: NonNull<ibv_qp>,
     qp_num: u32,
