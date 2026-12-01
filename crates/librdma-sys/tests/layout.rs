@@ -369,14 +369,19 @@ fn sdk_with_verbs_header() -> Result<PathBuf, String> {
     }
 }
 
-fn compile_and_run(sdk: &Path, source: &str) -> String {
+/// Compiles the probe; on failure returns clang's diagnostics.
+#[allow(
+    clippy::unwrap_in_result,
+    reason = "I/O failures here are test failures; only compile errors are returned"
+)]
+fn compile(sdk: &Path, source: &str) -> Result<PathBuf, String> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("librdma-sys-layout");
     fs::create_dir_all(&dir).unwrap();
     let src = dir.join("probe.c");
     let exe = dir.join("probe");
     fs::write(&src, source).unwrap();
 
-    let status = Command::new("xcrun")
+    let output = Command::new("xcrun")
         .args([
             "--sdk",
             "macosx",
@@ -390,21 +395,35 @@ fn compile_and_run(sdk: &Path, source: &str) -> String {
         .arg("-o")
         .arg(&exe)
         .arg(&src)
-        .status()
+        .output()
         .expect("failed to run clang");
-    assert!(
-        status.success(),
-        "probe failed to compile: {}",
-        src.display()
-    );
+    if output.status.success() {
+        Ok(exe)
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+}
 
-    let output = Command::new(&exe).output().expect("failed to run probe");
+fn run(exe: &Path) -> String {
+    let output = Command::new(exe).output().expect("failed to run probe");
     assert!(
         output.status.success(),
         "probe exited with {}",
         output.status
     );
     String::from_utf8(output.stdout).unwrap()
+}
+
+/// The identifiers clang reports as undeclared.
+fn undeclared_identifiers(diagnostics: &str) -> Vec<&str> {
+    const MARKER: &str = "use of undeclared identifier '";
+    diagnostics
+        .match_indices(MARKER)
+        .filter_map(|(at, _)| {
+            let rest = &diagnostics[at + MARKER.len()..];
+            rest.split_once('\'').map(|(name, _)| name)
+        })
+        .collect()
 }
 
 #[test]
@@ -421,8 +440,34 @@ fn layouts_match_sdk_header() {
     }
 
     let layouts = rust_layouts();
-    let constants = rust_constants();
-    let expected = parse_measurements(&compile_and_run(&sdk, &c_probe(&layouts, &constants)));
+    let mut constants = rust_constants();
+    let exe = match compile(&sdk, &c_probe(&layouts, &constants)) {
+        Ok(exe) => exe,
+        Err(diagnostics) => {
+            // Older SDKs lack some of Apple's later additions to the header
+            // (e.g. the Thunderbolt node and transport types). Skip exactly
+            // those constants; any other error fails the test.
+            let missing = undeclared_identifiers(&diagnostics);
+            let known = |name: &str| constants.iter().any(|&(constant, _)| constant == name);
+            assert!(
+                !missing.is_empty() && missing.iter().all(|name| known(name)),
+                "probe failed to compile against {}:\n{diagnostics}",
+                sdk.display()
+            );
+            eprintln!(
+                "NOTE layouts_match_sdk_header: {} does not declare {missing:?}; not checking them",
+                sdk.display()
+            );
+            constants.retain(|(name, _)| !missing.contains(name));
+            compile(&sdk, &c_probe(&layouts, &constants)).unwrap_or_else(|diagnostics| {
+                panic!(
+                    "probe failed to compile against {}:\n{diagnostics}",
+                    sdk.display()
+                )
+            })
+        }
+    };
+    let expected = parse_measurements(&run(&exe));
     let actual = rust_measurements(&layouts, &constants);
 
     assert_eq!(
