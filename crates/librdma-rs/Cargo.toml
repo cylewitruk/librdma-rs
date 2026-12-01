@@ -1,0 +1,26 @@
+[package]
+name = "librdma-rs"
+description = "Unofficial safe Rust wrappers for Apple's RDMA over Thunderbolt verbs API (librdma.dylib)"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+arrayvec.workspace = true
+bitflags.workspace = true
+libc.workspace = true
+librdma-sys.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[package.metadata.docs.rs]
+targets = ["aarch64-apple-darwin"]
+
+[lints]
+workspace = true

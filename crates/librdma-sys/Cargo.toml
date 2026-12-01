@@ -1,0 +1,23 @@
+[package]
+name = "librdma-sys"
+description = "Unofficial raw bindings to Apple's RDMA over Thunderbolt verbs API (librdma.dylib), loaded at runtime"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# No `links` key and no build script: librdma.dylib lives in the dyld shared
+# cache and is opened at runtime (see the crate docs).
+
+[dependencies]
+libc.workspace = true
+libloading.workspace = true
+
+[package.metadata.docs.rs]
+targets = ["aarch64-apple-darwin"]
+
+[lints]
+workspace = true

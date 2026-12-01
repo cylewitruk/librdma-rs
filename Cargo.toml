@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/cylewitruk/librdma-rs"
+keywords = ["rdma", "thunderbolt", "verbs", "macos", "ffi"]
+categories = ["external-ffi-bindings", "network-programming", "os::macos-apis"]
+
+[workspace.dependencies]
+librdma-sys = { path = "crates/librdma-sys", version = "0.1.0" }
+
+arrayvec = "0.7"
+bitflags = "2"
+libc = "0.2"
+libloading = "0.9"
+proptest = "1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+unused_imports = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+undocumented_unsafe_blocks = "deny"
+unused_trait_names = "deny"
+unwrap_in_result = "warn"
+empty_loop = "deny"
