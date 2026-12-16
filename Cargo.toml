@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
@@ -12,7 +12,7 @@ keywords = ["rdma", "thunderbolt", "verbs", "macos", "ffi"]
 categories = ["external-ffi-bindings", "network-programming", "os::macos-apis"]
 
 [workspace.dependencies]
-librdma-sys = { path = "crates/librdma-sys", version = "0.1.0" }
+librdma-sys = { path = "crates/librdma-sys", version = "0.2.0" }
 
 arrayvec = "0.7"
 bitflags = "2"

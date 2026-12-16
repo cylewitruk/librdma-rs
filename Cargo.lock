@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "librdma-rs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrayvec",
  "bitflags",
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "librdma-sys"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "libloading",
