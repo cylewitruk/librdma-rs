@@ -242,11 +242,19 @@ fn owned(held: Held) -> impl Iterator<Item = RegisteredBuf> {
     })
 }
 
-/// The buffers to hand back on completion.
-pub fn into_returned(held: Held) -> ReturnedBuffers {
-    ReturnedBuffers {
-        bufs: owned(held).collect(),
+/// Collects owned buffers in posting order and defers dropping shared clones.
+pub fn into_returned<const N: usize>(
+    held: Held,
+    shared: &mut ArrayVec<FrozenBuf, N>,
+) -> ReturnedBuffers {
+    let mut returned = ReturnedBuffers::new();
+    for part in held {
+        match part {
+            SendPart::Owned(buf) => returned.bufs.push(buf),
+            SendPart::Shared(buf) => shared.push(buf),
+        }
     }
+    returned
 }
 
 /// Restores the caller's [`SendParts`] after a failed post.

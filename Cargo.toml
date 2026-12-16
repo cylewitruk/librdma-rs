@@ -19,6 +19,7 @@ bitflags = "2"
 libc = "0.2"
 libloading = "0.9"
 proptest = "1"
+rustc-hash = "2"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

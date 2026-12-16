@@ -15,6 +15,7 @@ arrayvec.workspace = true
 bitflags.workspace = true
 libc.workspace = true
 librdma-sys.workspace = true
+rustc-hash.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

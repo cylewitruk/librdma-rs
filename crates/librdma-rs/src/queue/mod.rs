@@ -17,19 +17,23 @@ mod qp;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+use core::arch::asm;
 use core::ffi::c_int;
 use core::fmt;
 use core::marker::PhantomData;
 use core::mem::{self, ManuallyDrop, MaybeUninit};
 use core::ptr::{self, NonNull};
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use arrayvec::ArrayVec;
 use librdma_sys::{
     IBV_WC_RECV, IBV_WC_SUCCESS, IBV_WC_WITH_IMM, IBV_WC_WITH_INV, ibv_cq, ibv_poll_cq, ibv_wc,
     ibv_wc_imm,
 };
+use rustc_hash::FxHashMap;
 
 pub use self::completion::{Completion, WcStatus};
 use self::parts::Held;
@@ -40,6 +44,7 @@ pub use self::qp::{
 };
 use crate::context::Context;
 use crate::error::{Error, Result, check_ptr};
+use crate::mr::FrozenBuf;
 use crate::release_parents;
 
 /// Maximum completions fetched per `ibv_poll_cq` call.
@@ -101,7 +106,8 @@ struct CqInner {
 #[derive(Default)]
 struct Tracker {
     next_wr_id: u64,
-    requests: HashMap<u64, InFlight>,
+    // Only the tracker generates keys, always sequential u64s.
+    requests: FxHashMap<u64, InFlight>,
 }
 
 impl Tracker {
@@ -112,8 +118,20 @@ impl Tracker {
         wr_id
     }
 
-    fn get(&self, wr_id: u64) -> Option<&InFlight> {
-        self.requests.get(&wr_id)
+    /// Retires a live request, leaving a mismatched request tracked on panic.
+    fn complete(&mut self, wc: &ibv_wc) -> Option<InFlight> {
+        let Entry::Occupied(entry) = self.requests.entry(wc.wr_id) else {
+            // Destroying the QP already released this request.
+            return None;
+        };
+        let tracked = entry.get().qp_num;
+        assert!(
+            tracked == wc.qp_num,
+            "completion (wr_id {}, qp {}) for a request tracked on qp {tracked}",
+            wc.wr_id,
+            wc.qp_num,
+        );
+        Some(entry.remove())
     }
 
     fn remove(&mut self, wr_id: u64) -> Option<InFlight> {
@@ -195,51 +213,40 @@ impl CqInner {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Polls up to `out.len()` completions into `out`, keeping only the
+    /// Visits one provider batch of up to `max` completions, keeping only the
     /// fields verbs defines (see [`read_defined`]).
     ///
     /// The provider writes into uninitialised scratch, so fields it leaves
-    /// undefined are never read as Rust values. If a later chunk fails after
-    /// earlier ones succeeded, the completions already polled are returned
-    /// (the error recurs on the next poll).
+    /// undefined are never read as Rust values.
     ///
     /// # Safety
     ///
     /// Polling must be serialised by the caller.
-    unsafe fn poll_raw(&self, out: &mut [ibv_wc]) -> Result<usize> {
-        let mut total = 0;
-        while total < out.len() {
-            let mut scratch = [const { MaybeUninit::<ibv_wc>::uninit() }; POLL_BATCH];
-            let want = (out.len() - total).min(POLL_BATCH);
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_possible_wrap,
-                reason = "at most POLL_BATCH"
-            )]
-            let n = want as c_int;
-            // SAFETY: the CQ is live, `scratch` has room for `n` entries,
-            // and the caller serialises polling.
-            let ret = unsafe { ibv_poll_cq(self.ptr.as_ptr(), n, scratch.as_mut_ptr().cast()) };
-            let Ok(polled) = usize::try_from(ret) else {
-                if total > 0 {
-                    break;
-                }
-                // A negative return is not guaranteed to be an errno.
-                return Err(Error::Verb {
-                    verb: "ibv_poll_cq",
-                    source: io::Error::other(format!("returned {ret}")),
-                });
-            };
-            for (dst, raw) in out[total..].iter_mut().zip(&scratch[..polled]) {
-                // SAFETY: the provider wrote the first `polled` entries.
-                *dst = unsafe { read_defined(raw.as_ptr()) };
-            }
-            total += polled;
-            if polled < want {
-                break;
-            }
+    unsafe fn poll_raw(&self, max: usize, mut visit: impl FnMut(usize, ibv_wc)) -> Result<usize> {
+        let mut scratch = [const { MaybeUninit::<ibv_wc>::uninit() }; POLL_BATCH];
+        let want = max.min(POLL_BATCH);
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            reason = "at most POLL_BATCH"
+        )]
+        let n = want as c_int;
+        // SAFETY: the CQ is live, `scratch` has room for `n` entries,
+        // and the caller serialises polling.
+        let ret = unsafe { ibv_poll_cq(self.ptr.as_ptr(), n, scratch.as_mut_ptr().cast()) };
+        let Ok(polled) = usize::try_from(ret) else {
+            // A negative return is not guaranteed to be an errno.
+            return Err(Error::Verb {
+                verb: "ibv_poll_cq",
+                source: io::Error::other(format!("returned {ret}")),
+            });
+        };
+        for (i, raw) in scratch[..polled].iter().enumerate() {
+            // SAFETY: the provider wrote the first `polled` entries.
+            let wc = unsafe { read_defined(raw.as_ptr()) };
+            visit(i, wc);
         }
-        Ok(total)
+        Ok(polled)
     }
 }
 
@@ -296,6 +303,30 @@ impl Clone for CompletionQueue<Tracked> {
     }
 }
 
+/// Overlap receive cache misses with the handoff to the completion callback.
+#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+#[inline]
+fn prefetch_receive(completion: &Completion) {
+    // Limit speculative traffic when the caller reposts without reading.
+    const LINE_BYTES: usize = 128;
+    const MAX_LINES: usize = 24;
+
+    let Some(bytes) = completion.received().find(|bytes| !bytes.is_empty()) else {
+        return;
+    };
+    for line in bytes.chunks(LINE_BYTES).take(MAX_LINES) {
+        // SAFETY: Each address is inside a nonempty slice of a completed receive.
+        // PRFM only hints at a read and preserves registers and flags.
+        unsafe {
+            asm!(
+                "prfm pldl2keep, [{ptr}]",
+                ptr = in(reg) line.as_ptr(),
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+    }
+}
+
 impl CompletionQueue<Tracked> {
     /// Number of posted work requests whose completion has not been polled.
     pub fn in_flight(&self) -> usize {
@@ -305,8 +336,12 @@ impl CompletionQueue<Tracked> {
     /// Polls up to `max` completions, passing each to `on_completion`, and
     /// returns how many were polled. Does not block.
     ///
+    /// On Apple silicon, polling may prefetch part of a successful
+    /// receive before handing it to the caller.
+    ///
     /// The internal lock is released before `on_completion` runs, so it may
-    /// post new work requests.
+    /// post new work requests. If polling a later batch fails, this method
+    /// returns the error even if earlier callbacks have run.
     ///
     /// Completions are fetched in batches of up to 16 before callbacks run.
     /// If `on_completion` panics, the rest of its batch is dropped: the
@@ -320,17 +355,30 @@ impl CompletionQueue<Tracked> {
     ///
     /// If a completion carries a tracked request's `wr_id` but another queue
     /// pair's number, which requires misuse of a raw pointer (see
-    /// [`as_ptr`](Self::as_ptr)). That request's buffers stay tracked.
+    /// [`as_ptr`](Self::as_ptr)). The provider has already dequeued the
+    /// entire batch. Earlier completions are dropped without reporting
+    /// their tags. The mismatched request stays tracked. Later live requests
+    /// in the batch lose their completions and remain tracked until their
+    /// queue pairs are destroyed.
+    ///
+    /// Releasing a shared buffer can run its owner's destructor after
+    /// unlocking. A destructor that panics during unwinding aborts the process.
     pub fn poll(&self, max: usize, mut on_completion: impl FnMut(Completion)) -> Result<usize> {
         let mut total = 0;
+        let mut batch = ArrayVec::new();
         while total < max {
             let want = (max - total).min(POLL_BATCH);
-            let mut batch: [Option<Completion>; POLL_BATCH] = Default::default();
-            let polled = self.poll_batch(&mut batch[..want])?;
-            for completion in batch.iter_mut().take(polled).filter_map(Option::take) {
-                total += 1;
+            let polled = self.poll_batch(want, &mut batch)?;
+            if polled == 0 {
+                break;
+            }
+            total += batch.len();
+            for completion in batch.drain(..) {
+                #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+                prefetch_receive(&completion);
                 on_completion(completion);
             }
+            // Stale entries count toward a full provider batch, but not `max`.
             if polled < want {
                 break;
             }
@@ -338,57 +386,49 @@ impl CompletionQueue<Tracked> {
         Ok(total)
     }
 
-    fn poll_batch(&self, out: &mut [Option<Completion>]) -> Result<usize> {
-        let mut wcs = [ibv_wc::default(); POLL_BATCH];
-        // Declared before the lock guard, so on unwind its contents drop
-        // after the lock is released.
-        let mut completed: [Option<InFlight>; POLL_BATCH] = Default::default();
-        let polled = {
-            let mut in_flight = self.inner.lock();
-            // SAFETY: polling is serialised by the in-flight lock.
-            let polled = unsafe { self.inner.poll_raw(&mut wcs[..out.len()]) }?;
-            for (slot, wc) in completed.iter_mut().zip(&wcs[..polled]) {
-                // An unknown `wr_id` was queued before its QP was destroyed
-                // (its request is already released): nothing to report.
-                let Some(tracked) = in_flight.get(wc.wr_id).map(|entry| entry.qp_num) else {
-                    continue;
-                };
-                assert!(
-                    tracked == wc.qp_num,
-                    "completion (wr_id {}, qp {}) for a request tracked on qp {tracked}",
-                    wc.wr_id,
-                    wc.qp_num,
-                );
-                *slot = in_flight.remove(wc.wr_id);
+    /// Returns the provider count, appending only live completions to `out`.
+    fn poll_batch(&self, want: usize, out: &mut ArrayVec<Completion, POLL_BATCH>) -> Result<usize> {
+        // A last shared clone may run an external owner's Drop. Declare it
+        // before the guard so it drops after unlocking, even on unwind.
+        let mut shared = ArrayVec::<FrozenBuf, { POLL_BATCH * MAX_SGE }>::new();
+        let mut in_flight = self.inner.lock();
+        let retire = |_, wc| {
+            if let Some(request) = in_flight.complete(&wc) {
+                let buffers = parts::into_returned(request.held, &mut shared);
+                out.push(completion::new(wc, request.tag, request.kind, buffers));
             }
-            polled
         };
-        // Outside the lock: releasing shared parts may deregister memory and
-        // run an external owner's `Drop`.
-        for ((slot, &wc), entry) in out.iter_mut().zip(&wcs[..polled]).zip(&mut completed) {
-            let Some(InFlight {
-                tag, kind, held, ..
-            }) = entry.take()
-            else {
-                continue;
-            };
-            *slot = Some(completion::new(wc, tag, kind, parts::into_returned(held)));
-        }
-        Ok(polled)
+        // SAFETY: polling is serialised by the in-flight lock.
+        unsafe { self.inner.poll_raw(want, retire) }
     }
 }
 
 impl CompletionQueue<Unmanaged> {
     /// Polls up to `out.len()` completions into `out` and returns how many
-    /// were written. Does not block.
+    /// were written. Does not block. If a later batch fails, returns the
+    /// number of completions already written.
     ///
     /// Each carries the caller's `wr_id`. Fields verbs leaves undefined for
     /// the completion's status (and for UC) are zeroed: on failure, all but
     /// `wr_id`, `status`, `qp_num` and `vendor_err`, so the direction of a
     /// failed request must come from the caller's own bookkeeping.
     pub fn poll(&mut self, out: &mut [ibv_wc]) -> Result<usize> {
-        // SAFETY: `&mut self` on the CQ's only poller serialises polling.
-        unsafe { self.inner.poll_raw(out) }
+        let mut total = 0;
+        for chunk in out.chunks_mut(POLL_BATCH) {
+            // SAFETY: `&mut self` on the CQ's only poller serialises polling.
+            let result = unsafe { self.inner.poll_raw(chunk.len(), |i, wc| chunk[i] = wc) };
+            let n = match result {
+                Ok(n) => n,
+                // Preserve completions already returned by the provider.
+                Err(_) if total > 0 => break,
+                Err(error) => return Err(error),
+            };
+            total += n;
+            if n < chunk.len() {
+                break;
+            }
+        }
+        Ok(total)
     }
 }
 

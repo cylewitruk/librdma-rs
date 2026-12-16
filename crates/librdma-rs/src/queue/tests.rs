@@ -1,9 +1,11 @@
 //! Ownership and teardown tests against the fake provider.
 
 use std::assert_matches;
+use std::hint::black_box;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 
@@ -14,8 +16,8 @@ use librdma_sys::{
 };
 
 use super::{
-    Completion, CompletionQueue, QpConfig, QueuePair, RecvBatch, RecvParts, SendBatch, SendPart,
-    SendParts, WcStatus, WorkKind, read_defined,
+    Completion, CompletionQueue, InFlight, MAX_SGE, POLL_BATCH, QpConfig, QueuePair, RecvBatch,
+    RecvParts, SendBatch, SendPart, SendParts, WcStatus, WorkKind, read_defined,
 };
 use crate::fake::{self, Posted};
 use crate::{AccessFlags, Context, Error, MemoryRegion, ProtectionDomain, RegisteredBuf};
@@ -278,6 +280,85 @@ fn foreign_completion_panics_and_keeps_the_buffer() {
     let result = panic::catch_unwind(AssertUnwindSafe(|| poll_all(&cq)));
     assert!(result.is_err());
     assert_eq!(cq.in_flight(), 1, "the tracked receive is still in flight");
+
+    fake::complete(&posted, IBV_WC_SUCCESS);
+    assert_eq!(poll_all(&cq)[0].tag(), 5);
+}
+
+/// A full provider batch of stale IDs must not exhaust the caller's limit.
+#[test]
+fn poll_skips_stale_batch_after_qp_number_reuse() {
+    let Fixture { pd, cq, mut qp, .. } = fixture();
+    let frozen = pd.alloc_buf(64).unwrap().freeze();
+    for _ in 0..POLL_BATCH {
+        qp.post_send_shared(&frozen, 0).unwrap();
+    }
+    for posted in fake::posted() {
+        fake::complete(&posted, IBV_WC_SUCCESS);
+    }
+    fake::reuse_qp_num(qp.qp_num());
+    drop(qp);
+
+    let mut replacement = pd.create_qp(&cq, &cq, &QpConfig::default()).unwrap();
+    replacement.post_send_shared(&frozen, 42).unwrap();
+    fake::complete(&last_posted(), IBV_WC_SUCCESS);
+
+    let count = cq.poll(POLL_BATCH, |wc| assert_eq!(wc.tag(), 42)).unwrap();
+    assert_eq!(count, 1);
+    frozen.try_thaw().unwrap();
+}
+
+/// Even the first callback can reclaim all shared parts and post again.
+#[test]
+fn full_batch_releases_shared_parts_before_callbacks() {
+    let Fixture { pd, cq, mut qp, .. } = fixture();
+    let frozen = pd.alloc_buf(64).unwrap().freeze();
+    for tag in 0..POLL_BATCH {
+        let mut parts = SendParts::new();
+        for _ in 0..MAX_SGE {
+            parts.push(frozen.clone()).unwrap();
+        }
+        qp.post_send_gather(parts, tag as u64).unwrap();
+    }
+    for posted in fake::posted() {
+        fake::complete(&posted, IBV_WC_SUCCESS);
+    }
+
+    let mut first = Some(frozen);
+    let mut tags = Vec::new();
+    let count = cq
+        .poll(POLL_BATCH, |wc| {
+            tags.push(wc.tag());
+            if let Some(buf) = first.take() {
+                qp.post_recv(buf.try_thaw().unwrap(), 99).unwrap();
+            }
+        })
+        .unwrap();
+    assert_eq!(count, POLL_BATCH);
+    assert!(tags.into_iter().eq(0..POLL_BATCH as u64));
+    assert_eq!(cq.in_flight(), 1);
+}
+
+/// A panicking callback drops the rest of the fetched batch only.
+#[test]
+fn callback_panic_drops_undelivered_buffers() {
+    let Fixture { pd, cq, mut qp, .. } = fixture();
+    let marker = Arc::new(());
+    for tag in 0..3 {
+        qp.post_recv(register_vec(&[&pd], marker.clone()).unwrap(), tag)
+            .unwrap();
+    }
+    for posted in fake::posted() {
+        fake::complete(&posted, IBV_WC_SUCCESS);
+    }
+
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        cq.poll(2, |_| panic!("callback")).unwrap();
+    }));
+    assert!(result.is_err());
+    assert_eq!(Arc::strong_count(&marker), 2);
+    assert_eq!(poll_all(&cq)[0].tag(), 2);
+    assert_eq!(Arc::strong_count(&marker), 1);
 }
 
 #[test]
@@ -632,6 +713,30 @@ fn scatter_receive_fills_parts_in_order() {
     assert!(buffers.into_one().is_err(), "more than one buffer");
 }
 
+/// A short receive can start after empty parts and end within a cache line.
+#[test]
+fn short_receive_after_empty_part() {
+    let Fixture { pd, cq, mut qp, .. } = fixture();
+    let (empty, data) = pd.alloc_buf(4096).unwrap().split_at(0);
+    let mut parts = RecvParts::new();
+    parts.push(empty).unwrap();
+    parts.push(data).unwrap();
+    qp.post_recv_scatter(parts, 7).unwrap();
+
+    let payload = [0x5a; 129];
+    fake::complete_with_payload(&last_posted(), &payload);
+
+    let count = cq
+        .poll(1, |completion| {
+            let mut received = completion.received();
+            assert_eq!(received.next(), Some([].as_slice()));
+            assert_eq!(received.next(), Some(payload.as_slice()));
+            assert_eq!(received.next(), None);
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
 #[test]
 fn gather_failure_returns_every_part() {
     let Fixture { pd, cq, mut qp, .. } = fixture();
@@ -695,6 +800,39 @@ fn rejected_batch_posts_nothing_and_can_be_drained() {
     let tags: Vec<_> = batch.drain().map(|(_, tag)| tag).collect();
     assert_eq!(tags, [1, 2]);
     assert!(batch.is_empty());
+}
+
+/// A failed second provider poll leaves the first chunk and the untouched tail intact.
+#[test]
+fn unmanaged_poll_returns_completed_chunk_on_later_error() {
+    let ctx = fake::context();
+    let mut cq = ctx.create_unmanaged_cq(32).unwrap();
+    for wr_id in 0..=POLL_BATCH as u64 {
+        fake::push_completion(
+            &cq,
+            ibv_wc {
+                wr_id,
+                ..Default::default()
+            },
+        );
+    }
+
+    fake::fail_next_at("ibv_poll_cq", 1);
+    let mut out = [ibv_wc {
+        wr_id: u64::MAX,
+        ..Default::default()
+    }; POLL_BATCH + 1];
+    assert_eq!(cq.poll(&mut out).unwrap(), POLL_BATCH);
+    assert!(
+        out[..POLL_BATCH]
+            .iter()
+            .map(|wc| wc.wr_id)
+            .eq(0..POLL_BATCH as u64)
+    );
+    assert_eq!(out[POLL_BATCH].wr_id, u64::MAX);
+
+    assert_eq!(cq.poll(&mut out).unwrap(), 1);
+    assert_eq!(out[0].wr_id, POLL_BATCH as u64);
 }
 
 #[test]
@@ -916,5 +1054,64 @@ proptest! {
             prop_assert_eq!(out.vendor_err, wc.vendor_err);
             prop_assert_eq!((out.opcode, out.byte_len, out.wc_flags, imm_out), (0, 0, 0, 0));
         }
+    }
+}
+
+/// Measures tracked polling with prequeued shared sends on the fake provider.
+/// Run with `cargo test --release tracked_poll_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual timing run"]
+fn tracked_poll_cost() {
+    const DEPTH: usize = 64;
+    const ROUNDS: usize = 4096;
+    let ctx = fake::context();
+    let pd = ctx.alloc_pd().unwrap();
+    let cq = ctx.create_cq(u32::try_from(DEPTH).unwrap()).unwrap();
+    let frozen = pd.alloc_buf(64).unwrap().freeze();
+
+    for (batch, limit) in [(0, POLL_BATCH), (1, 1), (POLL_BATCH, POLL_BATCH)] {
+        let polls = DEPTH / batch.max(1);
+        let mut elapsed = Duration::ZERO;
+
+        for _ in 0..ROUNDS {
+            // Populate the tracker and provider outside the timed section.
+            let mut tracker = cq.inner.lock();
+            for tag in 0..polls * batch {
+                let wr_id = tracker.insert(InFlight {
+                    tag: tag as u64,
+                    kind: WorkKind::Send,
+                    qp_num: 1,
+                    qp_id: 1,
+                    held: SendParts::from(frozen.clone()).into(),
+                });
+                fake::push_completion(
+                    &cq,
+                    ibv_wc {
+                        wr_id,
+                        qp_num: 1,
+                        status: IBV_WC_SUCCESS,
+                        opcode: IBV_WC_SEND,
+                        ..Default::default()
+                    },
+                );
+            }
+            drop(tracker);
+
+            let mut total = 0;
+            let start = Instant::now();
+            for _ in 0..polls {
+                total += cq
+                    .poll(limit, |wc| {
+                        black_box(wc.tag());
+                    })
+                    .unwrap();
+            }
+            elapsed += start.elapsed();
+            assert_eq!(total, polls * batch);
+        }
+
+        let count = u32::try_from(ROUNDS * polls).unwrap();
+        let ns = elapsed.as_secs_f64() * 1e9 / f64::from(count);
+        println!("{batch} completions: {ns:.2} ns/poll");
     }
 }
