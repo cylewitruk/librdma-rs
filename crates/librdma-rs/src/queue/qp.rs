@@ -556,10 +556,10 @@ impl QueuePair<Tracked> {
     }
 
     /// Posts one send gathering `parts` in order into a single message. The
-    /// completion returns the owned parts, in order; shared parts are
-    /// released. The QP needs at least `parts.len()`
-    /// [`max_send_sge`](QpConfig::max_send_sge). Otherwise as
-    /// [`post_send`](Self::post_send).
+    /// completion returns the owned parts in order and releases shared
+    /// parts. Every part must be registered with the QP's protection domain.
+    /// Only nonempty parts count toward [`max_send_sge`](QpConfig::max_send_sge).
+    /// Otherwise as [`post_send`](Self::post_send).
     #[allow(
         clippy::result_large_err,
         reason = "returns the parts, held inline to avoid allocating"
@@ -598,9 +598,10 @@ impl QueuePair<Tracked> {
     }
 
     /// Posts one receive scattering a single message over `parts`, in order.
-    /// The completion returns them in order. The QP needs at least
-    /// `parts.len()` [`max_recv_sge`](QpConfig::max_recv_sge). Otherwise as
-    /// [`post_recv`](Self::post_recv).
+    /// The completion returns them in order. Every part must be registered
+    /// with the QP's protection domain. Only nonempty parts need local write
+    /// access and count toward [`max_recv_sge`](QpConfig::max_recv_sge).
+    /// Otherwise as [`post_recv`](Self::post_recv).
     #[allow(
         clippy::result_large_err,
         reason = "returns the parts, held inline to avoid allocating"

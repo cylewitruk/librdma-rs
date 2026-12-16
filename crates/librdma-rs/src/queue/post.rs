@@ -127,22 +127,19 @@ impl Pending {
     }
 }
 
-/// Checks that every part of `held` can be posted on `pd`; returns the
-/// number of scatter/gather entries it needs (empty parts need none).
-fn validate<D: Direction>(held: &Held, target: &Target<'_>) -> Result<usize> {
-    let pd = target.pd;
-    let mut sges = 0;
+/// Validates every part and builds a work request over its nonempty entries.
+/// Reserve one slot per part in `sges`. The returned request points into that
+/// slice, which must stay in place through the provider call.
+fn prepare<D: Direction>(held: &Held, target: &Target<'_>, sges: &mut [ibv_sge]) -> Result<D::Wr> {
+    let mut count = 0;
     for part in held {
         let buf = part.buf();
-        if buf.region_for(pd).is_none() {
-            return Err(Error::InvalidArgument(
-                "buffer is not registered with the queue pair's protection domain",
-            ));
-        }
-        if u32::try_from(buf.len()).is_err() {
-            return Err(Error::InvalidArgument("buffer longer than u32::MAX bytes"));
-        }
-        if buf.is_empty() {
+        let region = buf.region_for(target.pd).ok_or(Error::InvalidArgument(
+            "buffer is not registered with the queue pair's protection domain",
+        ))?;
+        let length = u32::try_from(buf.len())
+            .map_err(|_| Error::InvalidArgument("buffer longer than u32::MAX bytes"))?;
+        if length == 0 {
             continue;
         }
         if D::KIND == WorkKind::Recv && !buf.access().contains(AccessFlags::LOCAL_WRITE) {
@@ -150,14 +147,22 @@ fn validate<D: Direction>(held: &Held, target: &Target<'_>) -> Result<usize> {
                 "receive buffer is not registered with local write",
             ));
         }
-        sges += 1;
+
+        sges[count] = ibv_sge {
+            addr: buf.addr(),
+            length,
+            lkey: region.lkey(),
+        };
+        count += 1;
     }
-    if sges > target.max_sge as usize {
+
+    if count > target.max_sge as usize {
         return Err(Error::InvalidArgument(
             "more scatter/gather entries than the queue pair accepts",
         ));
     }
-    Ok(sges)
+    let num_sge = c_int::try_from(count).unwrap_or(c_int::MAX);
+    Ok(D::new(sges.as_mut_ptr(), num_sge))
 }
 
 /// Validates, tracks and posts `pending` as one chain of work requests,
@@ -182,40 +187,14 @@ pub fn submit<D: Direction>(
         return Ok(());
     }
 
-    let mut total = 0;
-    for request in pending.iter().flatten() {
-        total += validate::<D>(&request.held, target).map_err(|error| (error, Some(0)))?;
-    }
-    assert!(sges.len() >= total, "scratch space for every SGE");
-
-    // Fill the SGEs before taking any raw pointer into `sges`.
-    let mut cursor = 0;
-    for request in pending.iter().flatten() {
-        for part in &request.held {
-            let buf = part.buf();
-            if buf.is_empty() {
-                continue;
-            }
-            sges[cursor] = ibv_sge {
-                addr: buf.addr(),
-                length: u32::try_from(buf.len()).unwrap_or(u32::MAX),
-                lkey: buf.region_for(target.pd).expect("validated").lkey(),
-            };
-            cursor += 1;
-        }
-    }
-    let sge_base = sges.as_mut_ptr();
-    let mut cursor = 0;
-    for (wr, request) in wrs.iter_mut().zip(pending.iter().flatten()) {
-        let count = request
-            .held
-            .iter()
-            .filter(|part| !part.buf().is_empty())
-            .count();
-        // SAFETY: `cursor + count <= total <= sges.len()`.
-        let sg_list = unsafe { sge_base.add(cursor) };
-        *wr = D::new(sg_list, c_int::try_from(count).unwrap_or(c_int::MAX));
-        cursor += count;
+    // Give each request disjoint scratch so later writes cannot invalidate
+    // earlier SG lists. Empty parts leave unused slots after the live entries.
+    let mut remaining = sges;
+    for (wr, slot) in wrs.iter_mut().zip(pending.iter()) {
+        let held = &slot.as_ref().expect("every slot is filled").held;
+        let (entries, rest) = remaining.split_at_mut(held.len());
+        *wr = prepare::<D>(held, target, entries).map_err(|error| (error, Some(0)))?;
+        remaining = rest;
     }
 
     // Track every request before the provider can complete any of them.
@@ -324,9 +303,8 @@ impl<D: Direction> Batch<D> {
             .flatten()
             .map(|request| request.held.len())
             .sum();
-        self.wrs.clear();
+        // Preparation overwrites every WR and every SGE the provider can read.
         self.wrs.resize(self.pending.len(), D::Wr::default());
-        self.sges.clear();
         self.sges.resize(parts, ibv_sge::default());
         let result = submit::<D>(target, &mut self.pending, &mut self.wrs, &mut self.sges);
         match result {
