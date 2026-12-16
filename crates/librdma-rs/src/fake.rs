@@ -119,6 +119,15 @@ pub fn posted() -> Vec<Posted> {
     with(|nic| nic.posted.clone())
 }
 
+/// Completes and forgets the recorded posts, keeping capacity for the next round.
+pub fn complete_posted(status: ibv_wc_status) {
+    let mut posts = with(|nic| mem::take(&mut nic.posted));
+    for post in posts.drain(..) {
+        complete(&post, status);
+    }
+    with(|nic| nic.posted = posts);
+}
+
 /// Successful teardown calls so far, in order.
 pub fn events() -> Vec<&'static str> {
     with(|nic| nic.events.iter().map(|&(verb, _)| verb).collect())

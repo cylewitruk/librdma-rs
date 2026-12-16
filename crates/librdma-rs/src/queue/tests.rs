@@ -779,6 +779,62 @@ fn batch_posts_in_one_call_and_keeps_the_unposted_suffix() {
     assert_eq!(tags, [0, 1, 2, 3]);
 }
 
+/// A partial retry must rebuild the entries and count and end the new chain.
+#[test]
+fn scatter_batch_rebuilds_entries_for_the_unposted_suffix() {
+    let Fixture {
+        ctx,
+        pd,
+        cq,
+        mut qp,
+    } = fixture();
+    let other = ctx.alloc_pd().unwrap();
+    let (empty, first) = pd.alloc_buf(16).unwrap().split_at(0);
+    let (second, third) = RegisteredBuf::alloc_in([&other, &pd], 48)
+        .unwrap()
+        .split_at(20);
+    let key = second.region_for(&pd).unwrap().lkey();
+    let expected = [first.addr(), second.addr(), third.addr()];
+    let mut parts = RecvParts::from(first);
+    parts.push(empty).unwrap();
+    parts.push(second).unwrap();
+
+    let mut batch = RecvBatch::new();
+    batch.push(RecvParts::new(), 0);
+    batch.push(parts, 1);
+    batch.push(third, 2);
+    batch.push(pd.alloc_buf(12).unwrap(), 3);
+
+    // The third request follows a gap left by the empty part of the second.
+    fake::fail_next_at("ibv_post_recv", 3);
+    let err = qp.post_recv_batch(&mut batch).unwrap_err();
+    assert_eq!(err.posted(), Some(3));
+    assert_eq!(batch.len(), 1);
+    assert_eq!(cq.in_flight(), 3);
+
+    qp.post_recv_batch(&mut batch).unwrap();
+    let posts = fake::posted();
+    assert_eq!(posts.len(), 4);
+    assert!(posts[0].sges.is_empty());
+    assert_eq!(posts[3].len(), 12);
+    let [a, b] = posts[1].sges.as_slice() else {
+        panic!("expected two entries")
+    };
+    let [c] = posts[2].sges.as_slice() else {
+        panic!("expected one entry")
+    };
+    assert_eq!([a.addr, b.addr, c.addr], expected);
+    assert_eq!([a.length, b.length, c.length], [16, 20, 28]);
+    assert_eq!([b.lkey, c.lkey], [key, key]);
+
+    fake::complete_posted(IBV_WC_SUCCESS);
+    let completions = poll_all(&cq);
+    let tags: Vec<_> = completions.iter().map(Completion::tag).collect();
+    assert_eq!(tags, [0, 1, 2, 3]);
+    let sizes: Vec<_> = completions[1].received().map(<[u8]>::len).collect();
+    assert_eq!(sizes, [16, 0, 20]);
+}
+
 #[test]
 fn rejected_batch_posts_nothing_and_can_be_drained() {
     let Fixture {
@@ -789,17 +845,32 @@ fn rejected_batch_posts_nothing_and_can_be_drained() {
     } = fixture();
     let other_pd = ctx.alloc_pd().unwrap();
     let mut batch = RecvBatch::with_capacity(2);
-    batch.push(pd.alloc_buf(64).unwrap(), 1);
-    batch.push(other_pd.alloc_buf(64).unwrap(), 2); // wrong PD
 
-    let err = qp.post_recv_batch(&mut batch).unwrap_err();
-    assert_eq!(err.posted(), Some(0));
-    assert_matches!(err.error(), Error::InvalidArgument(_));
-    assert!(fake::posted().is_empty());
-    assert_eq!(cq.in_flight(), 0);
-    let tags: Vec<_> = batch.drain().map(|(_, tag)| tag).collect();
-    assert_eq!(tags, [1, 2]);
-    assert!(batch.is_empty());
+    // A foreign part invalidates the whole batch even when it is empty.
+    for len in [64, 0] {
+        let first = pd.alloc_buf(64).unwrap();
+        let second = pd.alloc_buf(64).unwrap();
+        let (foreign, _) = other_pd.alloc_buf(64).unwrap().split_at(len);
+        let expected = [first.addr(), second.addr(), foreign.addr()];
+        let mut parts = RecvParts::from(second);
+        parts.push(foreign).unwrap();
+        batch.push(first, 1);
+        batch.push(parts, 2);
+
+        let err = qp.post_recv_batch(&mut batch).unwrap_err();
+        assert_eq!(err.posted(), Some(0));
+        assert_matches!(err.error(), Error::InvalidArgument(_));
+        assert!(fake::posted().is_empty());
+        assert_eq!(cq.in_flight(), 0);
+
+        let [(a, tag_a), (b, tag_b)] = batch.drain().collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!([tag_a, tag_b], [1, 2]);
+        let addresses: Vec<_> = a.iter().chain(&b).map(RegisteredBuf::addr).collect();
+        assert_eq!(addresses, expected);
+        let sizes: Vec<_> = b.iter().map(|buf| buf.len()).collect();
+        assert_eq!(sizes, [64, len]);
+        assert!(batch.is_empty());
+    }
 }
 
 /// A failed second provider poll leaves the first chunk and the untouched tail intact.
@@ -922,6 +993,30 @@ fn wc_status_formats() {
         "remote access error"
     );
     assert_eq!(WcStatus(999).to_string(), "status 999");
+}
+
+/// A one-entry QP can gather or scatter a buffer plus an empty part.
+#[test]
+fn empty_parts_do_not_consume_sge_slots() {
+    let Fixture { pd, cq, .. } = fixture();
+    let mut qp = pd.create_qp(&cq, &cq, &QpConfig::default()).unwrap();
+    // SAFETY: no remote access is granted. The empty receive needs no write access.
+    let read_only =
+        unsafe { RegisteredBuf::alloc_with_access([&pd], 64, AccessFlags::empty()) }.unwrap();
+    let (empty, data) = read_only.split_at(0);
+    let mut recv = RecvParts::from(pd.alloc_buf(32).unwrap());
+    recv.push(empty).unwrap();
+    qp.post_recv_scatter(recv, 1).unwrap();
+
+    let (empty, _) = pd.alloc_buf(64).unwrap().split_at(0);
+    let mut send = SendParts::from(data);
+    send.push(empty).unwrap();
+    qp.post_send_gather(send, 2).unwrap();
+
+    let posts = fake::posted();
+    assert_eq!(posts.len(), 2);
+    assert_matches!(posts[0].sges.as_slice(), [ibv_sge { length: 32, .. }]);
+    assert_matches!(posts[1].sges.as_slice(), [ibv_sge { length: 64, .. }]);
 }
 
 #[test]
@@ -1053,6 +1148,70 @@ proptest! {
         } else {
             prop_assert_eq!(out.vendor_err, wc.vendor_err);
             prop_assert_eq!((out.opcode, out.byte_len, out.wc_flags, imm_out), (0, 0, 0, 0));
+        }
+    }
+}
+
+/// Measures tracked posting, including fake provider recording, without polling.
+/// Run with `cargo test --release tracked_post_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual timing run"]
+fn tracked_post_cost() {
+    const DEPTH: usize = 16;
+    const WARMUP: u32 = 512;
+    const ROUNDS: u32 = 4096;
+    let Fixture {
+        ctx,
+        pd,
+        cq,
+        mut qp,
+    } = fixture();
+    let others: Vec<_> = (0..7).map(|_| ctx.alloc_pd().unwrap()).collect();
+
+    for domains in [1, 8] {
+        // Put the target PD last to exercise the full registration search.
+        let pds = others[..domains - 1].iter().chain([&pd]);
+        let mut buffers: Vec<_> = (0..DEPTH)
+            .map(|_| RegisteredBuf::alloc_in(pds.clone(), 4096).unwrap())
+            .collect();
+        let mut batch = SendBatch::with_capacity(DEPTH);
+
+        for case in ["send", "recv", "batch"] {
+            let mut elapsed = Duration::ZERO;
+            for round in 0..WARMUP + ROUNDS {
+                if case == "batch" {
+                    for buf in buffers.drain(..) {
+                        batch.push(buf, 0);
+                    }
+                }
+
+                let start = Instant::now();
+                match case {
+                    "send" => {
+                        for buf in buffers.drain(..) {
+                            qp.post_send(buf, 0).unwrap();
+                        }
+                    }
+                    "recv" => {
+                        for buf in buffers.drain(..) {
+                            qp.post_recv(buf, 0).unwrap();
+                        }
+                    }
+                    _ => qp.post_send_batch(&mut batch).unwrap(),
+                }
+                let duration = start.elapsed();
+                if round >= WARMUP {
+                    elapsed += duration;
+                }
+
+                fake::complete_posted(IBV_WC_SUCCESS);
+                cq.poll(DEPTH, |wc| buffers.push(one(wc))).unwrap();
+                assert_eq!(buffers.len(), DEPTH);
+            }
+
+            let count = ROUNDS * u32::try_from(DEPTH).unwrap();
+            let ns = elapsed.as_secs_f64() * 1e9 / f64::from(count);
+            println!("{case} {domains} PDs: {ns:.2} ns/request");
         }
     }
 }
